@@ -489,6 +489,81 @@ class TestClient(unittest.TestCase):
         self.assertEqual(calls, [])
         client.close()
 
+    def test_async_cancellation_keeps_blocking_calls_serialized(self):
+        async def run():
+            loop = asyncio.get_running_loop()
+            started = asyncio.Event()
+            release = threading.Event()
+            workers = set()
+            entries = []
+
+            def blocking(*args):
+                workers.add(threading.current_thread())
+                entries.append("check" if len(args) == 3 else "report")
+                loop.call_soon_threadsafe(started.set)
+                if not release.wait(5):
+                    raise AssertionError("worker never released")
+                return RCLIENT_OK
+
+            async with AsyncRateLimitlyClient(COOKIE_KEY) as client:
+                client._client.check_rate_limit = blocking
+                client._client.report_latency = blocking
+                try:
+                    for i in range(100):
+                        task = asyncio.create_task(client.check_rate_limit())
+                        if i == 0:
+                            await asyncio.wait_for(started.wait(), 2)
+                        else:
+                            await asyncio.sleep(0)
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                finally:
+                    release.set()
+                self.assertEqual(await client.report_latency([]), RCLIENT_OK)
+                self.assertEqual(entries, ["check", "report"])
+                self.assertEqual(len(workers), 1)
+            self.assertFalse(any(worker.is_alive() for worker in workers))
+
+        asyncio.run(run())
+
+    def test_async_exit_drains_cancelled_call_before_closing(self):
+        async def run():
+            loop = asyncio.get_running_loop()
+            started = asyncio.Event()
+            release = threading.Event()
+            events = []
+
+            def report(reports):
+                loop.call_soon_threadsafe(started.set)
+                if release.wait(2):
+                    events.append("finished")
+                return RCLIENT_OK
+
+            async with AsyncRateLimitlyClient(COOKIE_KEY) as client:
+                client._client.report_latency = report
+                client._client.close = lambda: events.append("closed")
+                task = asyncio.create_task(client.report_latency([]))
+                await asyncio.wait_for(started.wait(), 2)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                # Exiting must let the loop run while it waits for the worker.
+                loop.call_soon(release.set)
+            self.assertEqual(events, ["finished", "closed"])
+
+        asyncio.run(run())
+
+    def test_async_calls_after_close_return_config_error(self):
+        async def run():
+            client = AsyncRateLimitlyClient(COOKIE_KEY)
+            client.close()
+            client.close()
+            self.assertEqual(await client.check_rate_limit(), (RCLIENT_ERR_CONFIG, None))
+            self.assertEqual(await client.report_latency([]), RCLIENT_ERR_CONFIG)
+
+        asyncio.run(run())
+
     def test_async_empty_request_uses_same_contract(self):
         async def run():
             client = AsyncRateLimitlyClient(
