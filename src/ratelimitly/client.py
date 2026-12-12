@@ -553,4 +553,4 @@ class AsyncRateLimitlyClient:
 
     async def __aexit__(self, _type, _value, _traceback) -> None:
         self._closed = True
-        await asyncio.get_running_loop().run_in_executor(None, self.close)
+        await asyncio.shield(asyncio.get_running_loop().run_in_executor(None, self.close))

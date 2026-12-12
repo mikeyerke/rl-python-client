@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "../src")))
 
@@ -551,6 +552,29 @@ class TestClient(unittest.TestCase):
                 # Exiting must let the loop run while it waits for the worker.
                 loop.call_soon(release.set)
             self.assertEqual(events, ["finished", "closed"])
+
+        asyncio.run(run())
+
+    def test_cancelled_exit_keeps_queued_close(self):
+        async def run():
+            loop = asyncio.get_running_loop()
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+            release = threading.Event()
+            closed = threading.Event()
+            blocker = loop.run_in_executor(None, release.wait, 5)
+            client = AsyncRateLimitlyClient(COOKIE_KEY)
+            client._client.close = closed.set
+            try:
+                task = asyncio.create_task(client.__aexit__(None, None, None))
+                await asyncio.sleep(0)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            finally:
+                release.set()
+            await blocker
+            await loop.run_in_executor(None, lambda: None)
+            self.assertTrue(closed.is_set())
 
         asyncio.run(run())
 
